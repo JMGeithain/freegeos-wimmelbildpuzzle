@@ -1,0 +1,401 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Wimmelbildpuzzle 1.0 fuer FreeGEOS
+ *  DATEI:     wbmal.goh  -  das Zeichenwerk: aus Figuren werden Bilder
+ *
+ *  Ein Wimmelbild ist eine Liste von Figuren (Obj): welche, wo, wie
+ *  gross, in welchen Farben. Eine Figur (Symbol) besteht aus Vielecken
+ *  und Ellipsen. Beides erzeugt tools/bilder.py. Weil erst hier in
+ *  Punkte umgerechnet wird, ist jedes Bild in jeder Groesse scharf.
+ *
+ *  Gemalt wird in einen Streifen (Target), ein Byte je Punkt, Farben der
+ *  GEOS-Palette. Die Raender sind geglaettet: Jede Zeile wird vierfach
+ *  abgetastet, waagerecht auf 1/16 Punkt genau (siehe FillEdges).
+ *
+ *  Aufbau eines Symbols (Bytes, Worte im Intel-Format):
+ *      word  unit      Groesse einer Einheit in 1/1024 Punkt (bei REF_W)
+ *      sword cx, cy    Mitte, ab dem Fusspunkt in 1/8 Punkt
+ *      byte  hw, hh    halbe Breite und Hoehe in Einheiten
+ *      dann die Teile: Art, Farbe, Punkte; Punkte sind sbyte x, y
+ *          0                               Ende
+ *          1, farbe, x, y, rx, ry          Ellipse
+ *          2, farbe, n, n Punkte           Vieleck
+ *          3, farbe, m, m mal (n, Punkte)  mehrere Umrisse (mit Loechern)
+ *      Farbe 1 .. 6: Farbe aus Obj.col, 9 .. 14: dieselbe, dunkler
+ *
+ *  tools/vorschau.c uebersetzt diese Datei auch auf dem PC.
+ *
+ ***********************************************************************/
+
+#define REF_W       1280        /* fuer diese Groesse sind die Bilder gedacht */
+#define REF_H       880
+#define MAX_EDGES   420         /* Kanten eines Teils */
+#define MAX_ACTIVE  60          /* davon in einer Zeile */
+#define MAX_LINE    2050        /* breiteste Zeile */
+
+/* Eine Figur auf dem Bild */
+typedef struct {
+    word    sym;                /* Nummer des Symbols */
+    sword   x, y;               /* Fusspunkt, bezogen auf REF_W x REF_H */
+    byte    scale;              /* 64 = Originalgroesse */
+    byte    flags;              /* OF_... */
+    byte    col[6];
+} Obj;
+#define OF_FLIP     1           /* gespiegelt */
+#define OF_FIND     0xf0        /* Suchbild: 1 .. 15 = gesuchte Figur */
+
+/* Himmel und Boden: Farbverlauf ueber die ganze Breite */
+typedef struct {
+    sword   y0, y1;
+    byte    a[3], b[3];         /* Rot, Gruen, Blau oben und unten */
+} Grad;
+
+/* Wohin gemalt wird */
+typedef struct {
+    byte   *p;                  /* erster Punkt */
+    word    w;                  /* Breite, zugleich Bytes je Zeile */
+    sword   t, b;               /* Zeilen t bis b - 1 des ganzen Bildes */
+    sword   ox, oy;             /* wird zu jeder Figur addiert, 1/16 Punkt */
+    word    sw, sh;             /* Massstab: Bild ist sw x sh Punkte gross */
+} Target;
+static Target tg;
+
+/* Rot, Gruen und Blau der 256 Farben, siehe InitColors */
+static byte palR[256], palG[256], palB[256];
+static byte palDark[256];               /* ein Drittel dunkler */
+static byte lev[32];                    /* 0 .. 255 (/8) -> Stufe 0 .. 5 */
+
+#define RGBI(r, g, b)   ((byte) (40 + 36 * (r) + 6 * (g) + (b)))
+
+/* naechste Farbe des Wuerfels aus 6 x 6 x 6 */
+static byte
+NearCol(word r, word g, word b)
+{
+    return RGBI(lev[r >> 3], lev[g >> 3], lev[b >> 3]);
+}
+
+static void
+InitColors(void)
+{
+    static const byte std[16][3] = {
+        { 0, 0, 0 }, { 0, 0, 170 }, { 0, 170, 0 }, { 0, 170, 170 },
+        { 170, 0, 0 }, { 170, 0, 170 }, { 170, 85, 0 }, { 170, 170, 170 },
+        { 85, 85, 85 }, { 85, 85, 255 }, { 85, 255, 85 }, { 85, 255, 255 },
+        { 255, 85, 85 }, { 255, 85, 255 }, { 255, 255, 85 }, { 255, 255, 255 }
+    };
+    word i;
+
+    for (i = 0; i < 32; i++) lev[i] = (byte) ((i * 8 + 4 + 25) / 51);
+    for (i = 0; i < 256; i++) {
+        if (i < 16) {
+            palR[i] = std[i][0];
+            palG[i] = std[i][1];
+            palB[i] = std[i][2];
+        } else if (i < 40) {
+            palR[i] = palG[i] = palB[i] = (byte) ((i < 32) ? (i - 16) * 17 : 0);
+        } else {
+            palR[i] = (byte) ((i - 40) / 36 * 51);
+            palG[i] = (byte) ((i - 40) / 6 % 6 * 51);
+            palB[i] = (byte) ((i - 40) % 6 * 51);
+        }
+    }
+    for (i = 0; i < 256; i++) {
+        palDark[i] = NearCol(palR[i] * 3 / 4, palG[i] * 3 / 4, palB[i] * 3 / 4);
+    }
+}
+
+/***********************************************************************
+ *              Vielecke fuellen
+ ***********************************************************************/
+
+/* Eine Kante. Zeilen zaehlen hier vierfach. */
+typedef struct {
+    sword   s0, s1;             /* von Zeile s0 bis vor s1 */
+    sdword  x, dx;              /* 1/16 Punkt, mal 65536; Zuwachs je Zeile */
+} Edge;
+static Edge  edge[MAX_EDGES];
+static word  numEdges;
+static sbyte delta[MAX_LINE];   /* Aenderung der Deckung je Punkt */
+
+static void
+AddEdge(sword xa, sword ya, sword xb, sword yb)
+{
+    Edge  *e;
+    sword  h, s0, s1;
+    sdword m;
+
+    if (ya > yb) {
+        h = ya; ya = yb; yb = h;
+        h = xa; xa = xb; xb = h;
+    }
+    /* Abgetastet wird bei 2, 6, 10 und 14 Sechzehnteln */
+    s0 = (ya + 1) >> 2;
+    s1 = (yb + 1) >> 2;
+    if (s0 >= s1 || s1 <= tg.t * 4 || s0 >= tg.b * 4 || numEdges == MAX_EDGES) return;
+    m = Slope(xb - xa, yb - ya);
+    e = &edge[numEdges++];
+    e->x = ((sdword) xa << 16) + m * (s0 * 4 + 2 - ya);
+    e->dx = m * 4;
+    if (s0 < tg.t * 4) {
+        e->x += e->dx * (tg.t * 4 - s0);
+        s0 = tg.t * 4;
+    }
+    e->s0 = s0;
+    e->s1 = s1;
+}
+
+/* Zeile y malen: Deckung aus delta aufaddieren, 64 = ganz */
+static void
+FlushRow(sword y, sword l, sword r, byte col)
+{
+    byte *d = tg.p + (word) (y - tg.t) * tg.w;
+    sword x = l, cov = 0;
+    word  n, k, q, cr = palR[col], cg = palG[col], cb = palB[col];
+
+    if (r >= (sword) tg.w) r = tg.w - 1;
+    while (x <= r) {
+        if (delta[x] == 0) {
+            n = CountZero((const byte *) &delta[x], r - x + 1);
+            if (cov > 60) {
+                FillBytes(d + x, col, n);
+                x += n;
+                continue;
+            }
+            if (cov < 4) {
+                x += n;
+                continue;
+            }
+        }
+        cov += delta[x];
+        delta[x] = 0;
+        if (cov > 60) {
+            d[x] = col;
+        } else if (cov >= 4) {
+            k = cov;
+            q = d[x];
+            n = 64 - k;
+            d[x] = RGBI(lev[(palR[q] * n + cr * k) >> 9],
+                        lev[(palG[q] * n + cg * k) >> 9],
+                        lev[(palB[q] * n + cb * k) >> 9]);
+        }
+        x++;
+    }
+}
+
+/***********************************************************************
+ *              FillEdges
+ ***********************************************************************
+ * ZWECK:       Alle Kanten in edge[] zu einer Flaeche fuellen.
+ * HINWEIS:     Je Teilzeile werden die Schnittpunkte sortiert; zwischen
+ *              dem ersten und zweiten, dritten und vierten ... ist innen.
+ *              Jeder Abschnitt aendert nur an Anfang und Ende delta[].
+ ***********************************************************************/
+static void
+FillEdges(byte col)
+{
+    static word act[MAX_ACTIVE];        /* Kanten der Zeile, nach x sortiert */
+    word    n = numEdges, na = 0, next = 0, i, j, gap;
+    sword   s, x, f, l = 0x7fff, r = -1, max = tg.w * 16;
+    Edge    e;
+    Edge   *p;
+    sbyte  *q;
+
+    if (n < 2) return;
+    for (gap = n / 2; gap; gap /= 2) {  /* nach Anfang sortieren (Shell) */
+        for (i = gap; i < n; i++) {
+            if (edge[i - gap].s0 <= edge[i].s0) continue;
+            e = edge[i];
+            for (j = i; j >= gap && edge[j - gap].s0 > e.s0; j -= gap) edge[j] = edge[j - gap];
+            edge[j] = e;
+        }
+    }
+    s = edge[0].s0;
+    for (;;) {
+        while (next < n && edge[next].s0 == s) {
+            if (na < MAX_ACTIVE) act[na++] = next;
+            next++;
+        }
+        if (!na && next == n) break;
+        for (i = 1; i < na; i++) {              /* fast immer schon sortiert */
+            gap = act[i];
+            for (j = i; j && edge[act[j - 1]].x > edge[gap].x; j--) act[j] = act[j - 1];
+            act[j] = gap;
+        }
+        for (i = 0; i < na; i++) {
+            x = (sword) (edge[act[i]].x >> 16);
+            if (x < 0) x = 0;
+            if (x > max) x = max;
+            f = x & 15;
+            x >>= 4;
+            q = &delta[x];
+            if (i & 1) {
+                q[0] -= 16 - f;
+                q[1] -= f;
+                if (x + 1 > r) r = x + 1;
+            } else {
+                q[0] += 16 - f;
+                q[1] += f;
+                if (x < l) l = x;
+            }
+        }
+        s++;
+        for (i = j = 0; i < na; i++) {
+            p = &edge[act[i]];
+            if (p->s1 > s) {
+                p->x += p->dx;
+                act[j++] = act[i];
+            }
+        }
+        na = j;
+        if (!(s & 3) || (!na && next == n)) {
+            if (r >= 0) FlushRow((s - 1) >> 2, l, r, col);
+            delta[tg.w] = delta[tg.w + 1] = 0;
+            l = 0x7fff;
+            r = -1;
+            if (s >= tg.b * 4) break;
+        }
+        if (!na && next < n) {                  /* Luecke ueberspringen */
+            if (r >= 0 && ((s - 1) >> 2) != (edge[next].s0 >> 2)) {
+                FlushRow((s - 1) >> 2, l, r, col);
+                delta[tg.w] = delta[tg.w + 1] = 0;
+                l = 0x7fff;
+                r = -1;
+            }
+            s = edge[next].s0;
+        }
+    }
+}
+
+/***********************************************************************
+ *              Figuren
+ ***********************************************************************/
+
+/* cos und sin fuer 24 Punkte auf dem Kreis, mal 64 */
+static const sbyte circ[24] = {
+    64, 62, 55, 45, 32, 17, 0, -17, -32, -45, -55, -62,
+    -64, -62, -55, -45, -32, -17, 0, 17, 32, 45, 55, 62
+};
+
+/* Lage der Figur, die gerade gemalt wird */
+static sword  oX, oY, oKx, oKy;
+#define PX(v)   (oX + Mul6((sword) (sbyte) (v), oKx))
+#define PY(v)   (oY + Mul6((sword) (sbyte) (v), oKy))
+
+/* Einen geschlossenen Umriss aus n Punkten einlesen */
+static const byte *
+AddContour(const byte *p, word n)
+{
+    sword x0, y0, x, y, u, v;
+
+    x0 = x = PX(p[0]);
+    y0 = y = PY(p[1]);
+    p += 2;
+    while (--n) {
+        u = PX(p[0]);
+        v = PY(p[1]);
+        p += 2;
+        AddEdge(x, y, u, v);
+        x = u;
+        y = v;
+    }
+    AddEdge(x, y, x0, y0);
+    return p;
+}
+
+static void
+AddEllipse(sword cx, sword cy, sword rx, sword ry)
+{
+    word  i, st = (rx + ry > 260) ? 1 : (rx + ry > 90) ? 2 : 3;
+    sword x, y, u, v;
+
+    x = cx + rx;
+    y = cy;
+    for (i = st; i <= 24; i += st) {
+        u = cx + Mul6(circ[i % 24], rx);
+        v = cy + Mul6(circ[(i + 18) % 24], ry);
+        AddEdge(x, y, u, v);
+        x = u;
+        y = v;
+    }
+}
+
+/* Massstab und Lage fuer Figur o mit Symbol s bestimmen, fuer Target tg.
+ * RUECKGABE: FALSE = liegt ausserhalb der Zeilen t bis b */
+static Boolean
+PlaceObj(const Obj *o, const byte *s)
+{
+    const sword *h = (const sword *) s;
+    sdword u = (sdword) *(const word *) s * o->scale / 64;
+    sword  e, fx = (sword) ((sdword) h[1] * o->scale / 64);
+    sword  fy = (sword) ((sdword) h[2] * o->scale / 64);
+
+    if (o->flags & OF_FLIP) fx = -fx;
+    oKx = (sword) (u * tg.sw / REF_W);
+    oKy = (sword) (u * tg.sh / REF_H);
+    oX = tg.ox + (sword) (((sdword) o->x * 16 + fx * 2) * tg.sw / REF_W);
+    oY = tg.oy + (sword) (((sdword) o->y * 16 + fy * 2) * tg.sh / REF_H);
+    e = Mul6(s[7], oKy) + 16;
+    if (oY + e < tg.t * 16 || oY - e >= tg.b * 16) return FALSE;
+    if (o->flags & OF_FLIP) oKx = -oKx;
+    return TRUE;
+}
+
+static void
+DrawObj(const Obj *o, const byte *s)
+{
+    const byte *p = s + 8;
+    byte  op, col, m;
+    sword k = (oKx < 0) ? -oKx : oKx;
+
+    while ((op = *p++) != 0) {
+        col = *p++;
+        if (col < 16) col = (col < 8) ? o->col[col - 1] : palDark[o->col[col - 9]];
+        numEdges = 0;
+        if (op == 1) {
+            AddEllipse(PX(p[0]), PY(p[1]), Mul6(p[2], k), Mul6(p[3], oKy));
+            p += 4;
+        } else if (op == 2) {
+            p = AddContour(p + 1, p[0]);
+        } else {
+            for (m = *p++; m; m--) p = AddContour(p + 1, p[0]);
+        }
+        FillEdges(col);
+    }
+}
+
+/***********************************************************************
+ *              DrawGrads
+ ***********************************************************************
+ * ZWECK:       Himmel und Boden eines Bildes malen: n Farbverlaeufe,
+ *              gerastert mit einem Muster aus 4 x 4 Punkten.
+ ***********************************************************************/
+static void
+DrawGrads(const Grad *g, word n)
+{
+    static const byte bayer[4][4] = {
+        { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 }
+    };
+    sword y, y0, y1;
+    word  i, k, x, f, v[3], q;
+    byte *d;
+    byte  pat[4];
+
+    for (; n; n--, g++) {
+        y0 = (sword) ((sdword) g->y0 * tg.sh / REF_H);
+        y1 = (sword) ((sdword) g->y1 * tg.sh / REF_H);
+        for (y = (y0 > tg.t) ? y0 : tg.t; y < y1 && y < tg.b; y++) {
+            f = (word) ((sdword) (y - y0) * 64 / (y1 - y0));
+            for (k = 0; k < 3; k++) {
+                q = (g->a[k] * (64 - f) + g->b[k] * f) / 64;
+                v[k] = q * 16 / 51;             /* 1/16 Stufe */
+            }
+            for (i = 0; i < 4; i++) {
+                q = 15 - bayer[y & 3][i];
+                pat[i] = RGBI((v[0] + q) / 16, (v[1] + q) / 16, (v[2] + q) / 16);
+            }
+            d = tg.p + (word) (y - tg.t) * tg.w;
+            for (x = 0; x < 4 && x < tg.w; x++) d[x] = pat[x];
+            if (tg.w > 4) CopyFwd(d + 4, d, tg.w - 4);  /* setzt das Muster fort */
+        }
+    }
+}

@@ -1,0 +1,815 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Wimmelbildpuzzle 1.0 fuer FreeGEOS
+ *  DATEI:     wbspiel.goh  -  Spielablauf: Aufteilung, Puzzle, Suchbild
+ *
+ *  Ablauf eines Spiels (sMode):
+ *      M_GALLERY   Bildauswahl
+ *      M_PAINT     das grosse Bild entsteht, je Tick ein Streifen
+ *      M_SHOW      einmal in Ruhe ansehen
+ *      M_PUZZLE    Teile legen          M_SEARCH   Figuren suchen
+ *      M_DONE      geschafft            M_FOUND    alles gefunden
+ *
+ ***********************************************************************/
+
+#pragma code_seg("GameCode")
+
+static word
+Rand(word n)                                /* Zufall 0 .. n - 1 */
+{
+    sSeedR = sSeedR * 1103515245L + 12345;
+    return ((word) (sSeedR >> 16) & 0x7fff) % n;
+}
+
+/* Sekunden seit Beginn; die Uhr steht, solange das Fenster zu ist */
+static void
+CountTime(void)
+{
+    dword now = TimerGetCount();
+
+    if (sMode == M_PUZZLE || sMode == M_SEARCH) {
+        sTicks += now - sClock;
+        sSecs = (sTicks > 3599999L) ? 59999U : (word) (sTicks / 60);
+    }
+    sClock = now;
+}
+
+/***********************************************************************
+ *              Aufteilung des Fensters
+ ***********************************************************************/
+
+/* Neue Fenstergroesse W x H: Bild und Auswahl einteilen. Ein laufendes
+ * Spiel malt sein Bild danach in der neuen Groesse noch einmal. */
+static void
+Layout(void)
+{
+    sword cw, ch, ow = PW, oh = PH;
+    word  i;
+
+    barH = (H < 420) ? 32 : 40;
+    footH = (H < 420) ? 34 : 40;
+
+    /* Das Bild fuellt das Fenster. Nur wenn es dabei zu sehr verzerrt
+     * wuerde, bleibt ein Rand. */
+    PW = (W > MAX_PW) ? MAX_PW : W;
+    PH = H - barH;
+    if ((sdword) PW * 10 > (sdword) PH * 18) PW = (sword) ((sdword) PH * 18 / 10);
+    if ((sdword) PW * 10 < (sdword) PH * 12) PH = (sword) ((sdword) PW * 10 / 12);
+    PW &= ~1;
+    picX = (W - PW) / 2;
+    picY = barH + (H - barH - PH) / 2;
+
+    cw = W / GAL_COLS - 14;
+    ch = (H - barH - footH) / GAL_ROWS - 28;
+    if ((sdword) ch * 16 > (sdword) cw * 11) ch = (sword) ((sdword) cw * 11 / 16);
+    if (ch > 204) ch = 204;               /* thW * thH passt in einen Block */
+    thH = ch;
+    thW = (sword) ((sdword) ch * 16 / 11) & ~1;
+    FreeThumbs();
+    sThumbBad = FALSE;
+    sThumbTry = 0;
+
+    if (sLaidW) {                           /* lose Teile mitnehmen */
+        for (i = 0; i < numPc; i++) {
+            pc[i].x = (sword) ((sdword) pc[i].x * PW / ow);
+            pc[i].y = (sword) ((sdword) pc[i].y * PH / oh);
+            pc[i].fly = 0;
+        }
+        InitKnobs();
+    }
+    if (sLaidW && sMode != M_GALLERY) {
+        CountTime();
+        if (sMode != M_PAINT) {
+            sAfter = sMode;
+            sResize = TRUE;
+        }
+        sMode = StartPaint() ? M_PAINT : M_GALLERY;
+    }
+    sLaidW = W;
+    sLaidH = H;
+    sSweep = -1;
+    sFull = TRUE;
+}
+
+/***********************************************************************
+ *              Zustaende
+ ***********************************************************************/
+
+static void
+SetMode(byte m)
+{
+    sMode = m;
+    sPeek = FALSE;
+    sDrag = NO_PIECE;
+    sFull = TRUE;
+}
+
+static void
+GoGallery(void)
+{
+    if (sMode == M_PUZZLE || (sMode == M_PAINT && sAfter == M_PUZZLE)) {
+        CountTime();                        /* laesst sich fortsetzen */
+        sHalf = TRUE;
+        sHalfPic = sPic;
+        sHalfTicks = sTicks;
+    }
+    if (sMode != M_GALLERY) sSel = sPic;
+    sFlakesOn = FALSE;
+    sSweep = -1;
+    SetMode(M_GALLERY);
+}
+
+/* Bild sPic malen lassen, danach geht es mit Zustand after weiter */
+static void
+BeginPaint(byte after)
+{
+    sFlakesOn = FALSE;
+    sSweep = -1;
+    numFind = picFinds[sPic];
+    sAfter = after;
+    sResize = sNoMem = FALSE;
+    if (!StartPaint()) {
+        sNoMem = TRUE;                      /* Mitteilung in der Leiste */
+        SetMode(M_GALLERY);
+        return;
+    }
+    SetMode(M_PAINT);
+}
+
+/* Neues Puzzle aus dem Bild sPic: alle Teile in die Schachtel */
+static void
+NewPuzzle(void)
+{
+    word i;
+
+    sPlayGrid = sGrid;
+    sHalf = FALSE;
+    cols = grid[sGrid][0];
+    rows = grid[sGrid][1];
+    numPc = cols * rows;
+    sSeed = (word) TimerGetCount();
+    for (i = 0; i < numPc; i++) {
+        pc[i].state = PS_BOX;
+        pc[i].x = pc[i].y = 0;
+        pc[i].fly = 0;
+    }
+    numLoose = numFixed = 0;
+    sTicks = 0;
+    sSecs = 0;
+    sTips = 0;
+    InitKnobs();
+}
+
+static void
+StartSearch(void)
+{
+    sFound = 0;
+    numFound = 0;
+    sWant = Rand(numFind);
+    sTipT = 0;
+    sTicks = 0;
+    sSecs = 0;
+    sFlakesOn = FALSE;
+    SetMode(M_SEARCH);
+    sClock = TimerGetCount();
+}
+
+/* Auswahl: Bild n beginnen */
+static void
+ChoosePic(word n)
+{
+    sPic = sSel = n;
+    if (sWantSearch) {
+        BeginPaint(M_SEARCH);
+    } else {
+        NewPuzzle();
+        BeginPaint(M_SHOW);
+    }
+}
+
+/* Das Bild ist fertig gemalt: weiter mit sAfter */
+static void
+PaintDone(void)
+{
+    byte m = sAfter;
+
+    /* sFound und numFound gehoeren zu einem laufenden Suchbild */
+    if (m == M_SEARCH && !sResize) StartSearch();
+    else SetMode(m);
+    sResize = FALSE;
+    sClock = TimerGetCount();
+}
+
+/***********************************************************************
+ *              Schluss: Lichtstreif und Flocken
+ ***********************************************************************/
+
+static void
+NewFlake(Flake *f, Boolean top)
+{
+    static const byte col[6][4] = {
+        { P(5,1,1), P(5,4,0), P(1,3,5), P(2,5,1) },     /* Konfetti */
+        { P(5,5,5), P(5,5,5), P(4,5,5), P(5,5,5) },     /* Schnee */
+        { P(5,3,4), P(5,5,5), P(5,2,4), P(5,4,5) },     /* Blueten */
+        { P(4,1,0), P(5,3,0), P(5,4,0), P(3,2,0) },     /* Laub */
+        { P(5,4,0), P(5,3,0), P(4,3,1), P(5,5,1) },     /* Korn, Laub */
+        { P(5,2,0), P(5,3,0), P(5,4,0), P(5,1,0) }      /* Flammen */
+    };
+    static const byte shape[6][2] = {
+        { 5, 5 }, { 0, 1 }, { 2, 1 }, { 3, 4 }, { 4, 3 }, { 6, 6 }
+    };
+    word k = picFlakes[sPic];
+
+    f->x = Rand(PW - 8) * 16;
+    f->y = top ? -8 * 16 : (sword) Rand(PH - 8) * 16;
+    f->vy = 10 + Rand(18);
+    f->vx = (sword) Rand(13) - 6;
+    f->col = col[k][Rand(4)];
+    f->shape = shape[k][Rand(2)];
+}
+
+static void
+Celebrate(void)
+{
+    word i;
+
+    for (i = 0; i < NUM_FLAKES; i++) NewFlake(&flake[i], FALSE);
+    sFlakesOn = TRUE;
+    sSweep = 0;
+    Snd(SND_DONE);
+}
+
+/***********************************************************************
+ *              Puzzle
+ ***********************************************************************/
+
+/* Teil p aus der Reihe der losen nehmen */
+static void
+DropOrder(word p)
+{
+    word i;
+
+    for (i = 0; i < numLoose && order[i] != p; i++);
+    if (i == numLoose) return;
+    for (numLoose--; i < numLoose; i++) order[i] = order[i + 1];
+}
+
+/* Teil p in n Schritten nach x, y fliegen lassen */
+static void
+Fly(word p, sword x, sword y, word n)
+{
+    pc[p].tx = x;
+    pc[p].ty = y;
+    pc[p].fly = (byte) n;
+}
+
+static word
+Dist(sword a, sword b)
+{
+    return (a > b) ? a - b : b - a;
+}
+
+static Boolean
+IsEdge(word p)
+{
+    word c = p % cols, r = p / cols;
+
+    return !c || !r || c + 1 == cols || r + 1 == rows;
+}
+
+/***********************************************************************
+ *              Release
+ ***********************************************************************
+ * ZWECK:       Ein Teil aus der Schachtel auf den Tisch legen, wenn dort
+ *              weniger als sLimit Teile liegen.
+ * RUECKGABE:   TRUE = es kam eines dazu
+ ***********************************************************************/
+static Boolean
+Release(void)
+{
+    word  i, n = 0, k, q, d, dmin, dmax;
+    sword cw = PW / cols, ch = PH / rows, x, y;
+    Boolean edge = FALSE;
+
+    if (numLoose >= sLimit || numLoose + numFixed >= numPc) return FALSE;
+    if (sOpts & OPT_EDGE) {
+        for (i = 0; i < numPc; i++) if (pc[i].state == PS_BOX && IsEdge(i)) edge = TRUE;
+    }
+    for (i = 0; i < numPc; i++) if (pc[i].state == PS_BOX && (!edge || IsEdge(i))) n++;
+    k = Rand(n);
+    for (i = 0; i < numPc; i++) {
+        if (pc[i].state == PS_BOX && (!edge || IsEdge(i)) && !k--) break;
+    }
+    /* Es kommt von oben rechts, wo die Knoepfe sind */
+    pc[i].state = PS_LOOSE;
+    pc[i].x = PW - cw - COLX(i % cols);
+    pc[i].y = -ch - ROWY(i / cols);
+    order[numLoose++] = (byte) i;
+    /* Von acht zufaelligen Plaetzen den nehmen, der am weitesten von den
+     * anderen losen Teilen entfernt ist */
+    dmax = 0;
+    for (n = 0; n < 8; n++) {
+        x = Rand(PW - cw - 8) + 4;
+        y = Rand(PH - ch - 8) + 4;
+        dmin = 0xffff;
+        for (k = 0; k + 1 < numLoose; k++) {
+            q = order[k];
+            d = Dist(x, COLX(q % cols) + pc[q].x) + Dist(y, ROWY(q / cols) + pc[q].y);
+            if (d < dmin) dmin = d;
+        }
+        if (!n || dmin > dmax) {
+            dmax = dmin;
+            Fly(i, x - COLX(i % cols), y - ROWY(i / cols), 10);
+        }
+    }
+    return TRUE;
+}
+
+/* Teil p liegt richtig */
+static void
+FixPiece(word p)
+{
+    DropOrder(p);
+    pc[p].state = PS_FIXED;
+    pc[p].x = pc[p].y = 0;
+    numFixed++;
+    sBarNew = TRUE;
+    DirtyPiece(p);
+    if (numFixed < numPc) {
+        Snd(SND_SNAP);
+        return;
+    }
+    CountTime();
+    sDone[sPic] |= 1 << sPlayGrid;
+    SetMode(M_DONE);
+    Celebrate();
+}
+
+/* Teil p wurde abgelegt: Passt es? Dann rutscht es an seinen Platz. */
+static void
+DropPiece(word p)
+{
+    sword cw = PW / cols, ch = PH / rows, tol = ((cw < ch) ? cw : ch) / 5;
+
+    if (tol < 9) tol = 9;
+    if (pc[p].x >= -tol && pc[p].x <= tol && pc[p].y >= -tol && pc[p].y <= tol) {
+        Fly(p, 0, 0, 3);
+    } else {
+        Snd(SND_DROP);
+    }
+}
+
+/* Welches lose Teil liegt an x, y zuoberst? */
+static word
+PieceAt(sword x, sword y)
+{
+    word i = numLoose, p;
+
+    while (i--) {
+        p = order[i];
+        if (!pc[p].fly && InPiece(p, x - pc[p].x, y - pc[p].y)) return p;
+    }
+    return NO_PIECE;
+}
+
+/* Teil p nach oben holen und am Zeiger festmachen */
+static void
+PickPiece(word p, sword x, sword y)
+{
+    DropOrder(p);
+    order[numLoose++] = (byte) p;
+    sDrag = p;
+    dragX = x - pc[p].x;
+    dragY = y - pc[p].y;
+    DirtyPiece(p);
+    Snd(SND_PICK);
+}
+
+static void
+MovePiece(word p, sword x, sword y)
+{
+    if (pc[p].x == x && pc[p].y == y) return;
+    DirtyPiece(p);
+    pc[p].x = x;
+    pc[p].y = y;
+    DirtyPiece(p);
+}
+
+/* Tipp: ein loses Teil fliegt von selbst an seinen Platz; beim Suchbild
+ * blinkt ein gelber Ring um die gesuchte Figur */
+static void
+Tip(void)
+{
+    word i, p;
+
+    if (sMode == M_SEARCH) {
+        if (!sTipT) sTipT = 80;
+        return;
+    }
+    if (sMode != M_PUZZLE || sPeek) return;
+    for (i = numLoose; i--; ) {
+        p = order[i];
+        if (!pc[p].fly && p != sDrag) {
+            DropOrder(p);
+            order[numLoose++] = (byte) p;
+            Fly(p, 0, 0, 14);
+            sTips++;
+            return;
+        }
+    }
+}
+
+/***********************************************************************
+ *              Suchbild
+ ***********************************************************************/
+
+static void
+DirtyFind(word k)
+{
+    sword x = (find[k].l + find[k].r) / 2, y = (find[k].t + find[k].b) / 2;
+
+    Dirty(x - findR[k] - 1, y - findR[k] - 1, x + findR[k] + 2, y + findR[k] + 2);
+}
+
+/* Klick auf x, y: die gesuchte Figur? Mit etwas Rand, damit auch kleine
+ * leicht zu treffen sind. */
+static void
+SearchAt(sword x, sword y)
+{
+    Box *q = &find[sWant];
+    word k;
+
+    if (x < q->l - 5 || x >= q->r + 5 || y < q->t - 5 || y >= q->b + 5) {
+        Snd(SND_MISS);
+        return;
+    }
+    sFound |= 1 << sWant;
+    numFound++;
+    sTipT = 0;
+    DirtyFind(sWant);
+    sBarNew = TRUE;
+    if (numFound == numFind) {
+        CountTime();
+        sDone[sPic] |= DONE_SEARCH;
+        SetMode(M_FOUND);
+        Celebrate();
+        return;
+    }
+    Snd(SND_FOUND);
+    for (k = Rand(numFind); sFound & (1 << k); ) if (++k == numFind) k = 0;
+    sWant = k;
+}
+
+/***********************************************************************
+ *              Step, Busy: was sich von selbst bewegt
+ ***********************************************************************/
+
+/* Ein Schritt, 30-mal je Sekunde */
+static void
+Step(void)
+{
+    word   i, p;
+    Piece *q;
+    Flake *f;
+
+    if (sMode == M_PUZZLE) {
+        for (i = 0; i < numLoose; i++) {
+            p = order[i];
+            q = &pc[p];
+            if (!q->fly) continue;
+            MovePiece(p, q->x + (q->tx - q->x) / (sword) q->fly,
+                      q->y + (q->ty - q->y) / (sword) q->fly);
+            if (!--q->fly && !q->x && !q->y) {
+                FixPiece(p);
+                break;
+            }
+        }
+        if (sMode == M_PUZZLE && !sPeek && ++sPause >= 3) {
+            sPause = 0;
+            Release();
+        }
+    }
+    if (sTipT) {
+        sTipT--;
+        if (!(sTipT & 7)) DirtyFind(sWant);
+    }
+    if (sSweep >= 0) {                      /* Lichtstreif wandert */
+        Dirty(sSweep, 0, sSweep + SWEEP_W + SWEEP_DX, PH);
+        sSweep += SWEEP_DX;
+        if (sSweep > PW) sSweep = -1;
+    }
+    if (sFlakesOn) {
+        for (i = 0, f = flake; i < NUM_FLAKES; i++, f++) {
+            sword x = f->x >> 4, y = f->y >> 4;
+
+            f->x += f->vx;
+            f->y += f->vy;
+            if (!Rand(12)) f->vx = (sword) Rand(17) - 8;
+            if (f->x < 0) f->x = 0;
+            if ((f->x >> 4) > PW - 8) f->x = (PW - 8) * 16;
+            if ((f->y >> 4) >= PH) {
+                Dirty(x, y, x + 8, y + 8);
+                NewFlake(f, TRUE);
+                continue;
+            }
+            Dirty((x < (f->x >> 4)) ? x : f->x >> 4, y,
+                  ((x > (f->x >> 4)) ? x : f->x >> 4) + 8, (f->y >> 4) + 8);
+        }
+    }
+}
+
+/* Muss die Uhr weiterlaufen? */
+static Boolean
+Busy(void)
+{
+    word i;
+
+    if (sFull || sBarNew || sFootNew || sFlakesOn || sSweep >= 0 || sTipT || numDirty) return TRUE;
+    if (sMode == M_PAINT) return TRUE;
+    if (sMode == M_GALLERY) {
+        for (i = 0; i < NUM_PICS; i++) if (!sThumb[i] && !sThumbBad) return TRUE;
+        return FALSE;
+    }
+    if (sMode != M_PUZZLE || sPeek) return FALSE;
+    if (numLoose < sLimit && numLoose + numFixed < numPc) return TRUE;
+    for (i = 0; i < numLoose; i++) if (pc[order[i]].fly) return TRUE;
+    return FALSE;
+}
+
+/***********************************************************************
+ *              DrawChanges
+ ***********************************************************************
+ * ZWECK:       Nach den Schritten eines Ticks: an den Bildern
+ *              weitermalen und zeigen, was sich geaendert hat.
+ ***********************************************************************/
+static void
+DrawChanges(void)
+{
+    word n;
+
+    curGs = (GStateHandle) @call WBField::MSG_VIS_VUP_CREATE_GSTATE();
+    if (!curGs) return;
+    GrApplyTranslation(curGs, MakeWWFixed(orgX), MakeWWFixed(orgY));
+    if (sFull) {
+        sFull = sBarNew = sFootNew = FALSE;
+        numDirty = 0;
+        PaintAll(0, 0, W, H);
+    }
+    if (sMode == M_GALLERY) {               /* naechstes kleines Bild */
+        for (n = 0; n < NUM_PICS && sThumb[n]; n++);
+        if (n < NUM_PICS && !sThumbBad) {
+            PaintThumb(n);
+            if (!sThumb[n] && ++sThumbTry == 100) sThumbBad = TRUE;
+            PaintCell(n);
+        }
+    } else if (sMode == M_PAINT) {          /* naechster Streifen */
+        PaintBand(sPainted);
+        sPainted++;
+        Compose(0, (sPainted - 1) * bandH, PW, sPainted * bandH);
+        if (sPainted == numBands) PaintDone();
+    }
+    for (n = 0; n < numDirty; n++) {
+        Compose(dirty[n].l, dirty[n].t, dirty[n].r, dirty[n].b);
+    }
+    numDirty = 0;
+    if (sBarNew || sFootNew) {
+        SetButtons();
+        if (sBarNew) PaintBar();
+        if (sFootNew && sMode == M_GALLERY) PaintFoot();
+        sBarNew = sFootNew = FALSE;
+    }
+    GrDestroyState(curGs);
+    curGs = NullHandle;
+}
+
+/***********************************************************************
+ *              Knoepfe und Klicks
+ ***********************************************************************/
+
+/* Knopf id wirkt, siehe SetButtons */
+static void
+DoButton(byte id)
+{
+    if (id >= B_GRID) {
+        sGrid = id - B_GRID;
+        sFootNew = TRUE;
+        return;
+    }
+    switch (id) {
+    case B_GALLERY: GoGallery(); break;
+    case B_TIP:     Tip(); break;
+    case B_RESUME:                          /* angefangenes Puzzle */
+        sPic = sSel = sHalfPic;
+        sTicks = sHalfTicks;
+        sHalf = FALSE;
+        BeginPaint(M_PUZZLE);
+        break;
+    case B_PEEK:
+        sPeek = !sPeek;
+        DirtyAll();
+        break;
+    case B_GO:
+        SetMode(M_PUZZLE);
+        sClock = TimerGetCount();
+        break;
+    case B_SEARCH:
+        if (sMode == M_GALLERY) {
+            sWantSearch = TRUE;
+            sFootNew = TRUE;
+        } else StartSearch();
+        break;
+    case B_PUZZLE:
+        if (sMode == M_GALLERY) {
+            sWantSearch = FALSE;
+            sFootNew = TRUE;
+        } else {
+            sFlakesOn = FALSE;
+            NewPuzzle();
+            SetMode(M_SHOW);
+        }
+        break;
+    }
+}
+
+static byte
+ButtonAt(sword x, sword y)
+{
+    word i;
+
+    for (i = 0; i < numBtn; i++) {
+        if (x >= btn[i].l && x < btn[i].r && y >= btn[i].t && y < btn[i].b) return btn[i].id;
+    }
+    return B_NONE;
+}
+
+static void
+PressAt(sword x, sword y)
+{
+    sword tx, ty;
+    word  n;
+
+    sBtnDown = ButtonAt(x, y);
+    if (sBtnDown != B_NONE) {
+        if (y < barH) sBarNew = TRUE;
+        else sFootNew = TRUE;
+        return;
+    }
+    if (sMode == M_GALLERY) {
+        for (n = 0; n < NUM_PICS; n++) {
+            ThumbPos(n, &tx, &ty);
+            if (x >= tx && x < tx + thW && y >= ty && y < ty + thH + 18) {
+                ChoosePic(n);
+                return;
+            }
+        }
+        return;
+    }
+    x -= picX;
+    y -= picY;
+    if (x < 0 || y < 0 || x >= PW || y >= PH) return;
+    if (sMode == M_SHOW) DoButton(B_GO);
+    else if (sMode == M_SEARCH) SearchAt(x, y);
+    else if (sMode == M_PUZZLE) {
+        if (sPeek) {
+            DoButton(B_PEEK);
+            sBarNew = TRUE;
+            return;
+        }
+        n = PieceAt(x, y);
+        if (n != NO_PIECE) PickPiece(n, x, y);
+    }
+}
+
+/* Zeiger bewegt; ein Teil darf hoechstens zur Haelfte hinausragen */
+static void
+DragTo(sword x, sword y)
+{
+    word  p = sDrag;
+    sword l = COLX(p % cols), t = ROWY(p / cols), cw = PW / cols, ch = PH / rows;
+
+    if (p == NO_PIECE) return;
+    x -= picX + dragX;
+    y -= picY + dragY;
+    if (x < -l - cw / 2) x = -l - cw / 2;
+    if (x > PW - l - cw / 2) x = PW - l - cw / 2;
+    if (y < -t - ch / 2) y = -t - ch / 2;
+    if (y > PH - t - ch / 2) y = PH - t - ch / 2;
+    MovePiece(p, x, y);
+}
+
+static void
+ReleaseAt(sword x, sword y)
+{
+    byte id = sBtnDown;
+    word p = sDrag;
+
+    if (id != B_NONE) {
+        sBtnDown = B_NONE;
+        sBarNew = TRUE;
+        if (sMode == M_GALLERY) sFootNew = TRUE;
+        if (ButtonAt(x, y) == id) DoButton(id);
+    } else if (p != NO_PIECE) {
+        sDrag = NO_PIECE;
+        DropPiece(p);
+    }
+}
+
+/***********************************************************************
+ *              Sichern und fortsetzen
+ ***********************************************************************/
+
+/* So steht ein angefangenes Puzzle in der GEOS.INI. Lage der Teile in
+ * 1/4096 der Bildgroesse, denn das Fenster kann sich aendern. */
+typedef struct {
+    byte  version, pic, grid, valid;
+    word  seed;
+    dword ticks;
+    byte  numLoose;
+    byte  order[MAX_PIECES];
+    struct {
+        byte  state;
+        sword x, y;
+    } pc[MAX_PIECES];
+} SaveGame;
+
+static void
+SavePuzzle(void)
+{
+    MemHandle h = MemAlloc(sizeof(SaveGame), HF_SWAPABLE, HAF_ZERO_INIT);
+    SaveGame *s;
+    word      i;
+    byte      m = (sMode == M_PAINT) ? sAfter : sMode;
+
+    if (!h) return;
+    s = (SaveGame *) MemLock(h);
+    s->version = SAVE_VERSION;
+    CountTime();
+    if (m == M_PUZZLE) {
+        sHalfPic = sPic;
+        sHalfTicks = sTicks;
+    }
+    s->valid = (m == M_PUZZLE || sHalf);
+    if (s->valid) {
+        s->pic = (byte) sHalfPic;
+        s->grid = (byte) sPlayGrid;
+        s->seed = sSeed;
+        s->ticks = sHalfTicks;
+        s->numLoose = (byte) numLoose;
+        memcpy(s->order, order, numLoose);
+        for (i = 0; i < numPc; i++) {
+            s->pc[i].state = pc[i].state;
+            /* ein fliegendes Teil ist schon angekommen */
+            s->pc[i].x = (sword) ((sdword) (pc[i].fly ? pc[i].tx : pc[i].x) * 4096 / PW);
+            s->pc[i].y = (sword) ((sdword) (pc[i].fly ? pc[i].ty : pc[i].y) * 4096 / PH);
+        }
+    }
+    InitFileWriteData(INI_CAT, "Partie", s, sizeof(SaveGame));
+    MemFree(h);
+}
+
+/* Angefangenes Puzzle lesen; das Fenster ist schon eingeteilt */
+static void
+ResumePuzzle(void)
+{
+    MemHandle h = MemAlloc(sizeof(SaveGame), HF_SWAPABLE, HAF_ZERO_INIT);
+    SaveGame *s;
+    word      i, k, size = sizeof(SaveGame);
+    byte      seen[MAX_PIECES];
+    Boolean   ok;
+
+    if (!h) return;
+    s = (SaveGame *) MemLock(h);
+    ok = !InitFileReadDataBuffer(INI_CAT, "Partie", s, sizeof(SaveGame), &size) &&
+         size == sizeof(SaveGame) && s->version == SAVE_VERSION && s->valid &&
+         s->pic < NUM_PICS && s->grid < NUM_GRIDS;
+    if (ok) {
+        sPic = sSel = s->pic;
+        k = sGrid;
+        sGrid = s->grid;
+        NewPuzzle();
+        sGrid = k;
+        sSeed = s->seed;
+        InitKnobs();
+        sTicks = s->ticks;
+        memset(seen, 0, sizeof(seen));
+        for (i = 0; i < s->numLoose && i < numPc; i++) {
+            k = s->order[i];
+            if (k >= numPc || seen[k] || s->pc[k].state != PS_LOOSE) continue;
+            seen[k] = TRUE;
+            order[numLoose++] = (byte) k;
+            pc[k].state = PS_LOOSE;
+            pc[k].x = (sword) ((sdword) s->pc[k].x * PW / 4096);
+            pc[k].y = (sword) ((sdword) s->pc[k].y * PH / 4096);
+        }
+        for (i = 0; i < numPc; i++) {
+            if (s->pc[i].state == PS_FIXED) {
+                pc[i].state = PS_FIXED;
+                numFixed++;
+            }
+        }
+        BeginPaint(M_PUZZLE);
+    }
+    MemFree(h);
+}
+
+#pragma code_seg()

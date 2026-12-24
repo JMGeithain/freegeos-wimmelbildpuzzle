@@ -1,0 +1,87 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Wimmelbildpuzzle 1.0 fuer FreeGEOS
+ *  DATEI:     wbton.goh  -  Klaenge ueber die Sound-Bibliothek
+ *
+ *  Das Spielfeld (UI-Thread) ruft Snd(SND_...) auf; das schickt eine
+ *  Nachricht an den Prozess, der die Klaenge angemeldet hat und spielt.
+ *
+ ***********************************************************************/
+
+/* Eine Notenfolge besteht aus Befehlen: Instrument waehlen, Ton an,
+ * DeltaTick(n) = n Takte warten, Ton aus. NOTE fasst einen Ton zusammen. */
+#define INSTR(i)    ChangeEnvelope(0, i, IT_STANDARD_TABLE)
+#define NOTE(f, n)  VoiceOn(0, f, DYNAMIC_F), DeltaTick(n), VoiceOff(0)
+#define SONG_END    General(GE_END_OF_SONG)
+
+static const word sndPick[] = {             /* Teil wird aufgenommen */
+    INSTR(IP_WOODBLOCK), NOTE(MIDDLE_C, 2), SONG_END
+};
+static const word sndDrop[] = {             /* ... und abgelegt */
+    INSTR(IP_WOODBLOCK), NOTE(MIDDLE_G / 2, 2), SONG_END
+};
+static const word sndSnap[] = {             /* Teil passt */
+    INSTR(IP_TINKLE_BELL), NOTE(MIDDLE_G, 3), NOTE(HIGH_C, 6), SONG_END
+};
+static const word sndFound[] = {            /* Figur gefunden */
+    INSTR(IP_TINKLE_BELL), NOTE(MIDDLE_E, 4), NOTE(MIDDLE_G, 4),
+    NOTE(HIGH_C, 8), SONG_END
+};
+static const word sndMiss[] = {             /* daneben geklickt */
+    INSTR(IP_WOODBLOCK), NOTE(MIDDLE_C / 2, 3), SONG_END
+};
+static const word sndDone[] = {             /* geschafft! */
+    INSTR(IP_TINKLE_BELL), NOTE(MIDDLE_C, 5), NOTE(MIDDLE_E, 5),
+    NOTE(MIDDLE_G, 5), NOTE(HIGH_C, 10), NOTE(MIDDLE_G, 5), NOTE(HIGH_C, 5),
+    NOTE(HIGH_E, 10), NOTE(HIGH_G, 20), SONG_END
+};
+
+/* Reihenfolge wie SND_... */
+static const word * const sndTab[NUM_SND] = {
+    sndPick, sndDrop, sndSnap, sndFound, sndMiss, sndDone
+};
+static MemHandle hSnd[NUM_SND];             /* NullHandle = bleibt stumm */
+static word      sSndLast = NUM_SND;        /* zuletzt gespielt */
+
+/* Klaenge anmelden (Prozess-Thread, beim Start) */
+static void
+SoundInit(void)
+{
+    word i;
+    for (i = 0; i < NUM_SND; i++) {
+        if (SoundAllocMusic(sndTab[i], 1, &hSnd[i]) != SOUND_ERROR_NO_ERRORS) {
+            hSnd[i] = NullHandle;
+        }
+    }
+}
+
+/* Klaenge anhalten und freigeben (Prozess-Thread, beim Ende) */
+static void
+SoundExit(void)
+{
+    word i;
+    for (i = 0; i < NUM_SND; i++) {
+        if (hSnd[i]) {
+            SoundStopMusic(hSnd[i]);
+            SoundFreeMusic(hSnd[i]);
+            hSnd[i] = NullHandle;
+        }
+    }
+}
+
+/* Klang spielen; der vorige wird abgebrochen (eine Stimme) */
+static void
+PlaySound(word snd)
+{
+    if (!hSnd[snd]) return;
+    if (sSndLast < NUM_SND && hSnd[sSndLast]) SoundStopMusic(hSnd[sSndLast]);
+    sSndLast = snd;
+    SoundPlayMusic(hSnd[snd], SP_GAME, 8, EOSF_UNLOCK);
+}
+
+/* Vom Spielfeld aus: Klang beim Prozess bestellen */
+static void
+Snd(word snd)
+{
+    if (sOpts & OPT_SOUND) @send process::MSG_WBP_SOUND(snd);
+}

@@ -1,0 +1,657 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Wimmelbildpuzzle 1.0 fuer FreeGEOS
+ *  DATEI:     wbteil.goh  -  Puzzleteile und der Tisch
+ *
+ *  Ein Teil hat kein eigenes Bild. Aus den Formen der vier Raender wird
+ *  Zeile fuer Zeile berechnet, welche Punkte des grossen Bildes ihm
+ *  gehoeren (PieceRow); diese werden aus den Streifen kopiert.
+ *
+ *  Gezeichnet wird wie bei Wuerfelglueck: Ein Rechteck des Tisches
+ *  entsteht fertig im Speicher (Compose) und kommt mit einem einzigen
+ *  GrDrawBitmap auf den Bildschirm. So flackert nichts.
+ *
+ ***********************************************************************/
+
+#pragma code_seg("TableCode")
+
+/***********************************************************************
+ *              Formen der Teile
+ ***********************************************************************/
+
+/* Ein Knopf (Nase) des Puzzles: halbe Breite je Abstand vom Rand, beides
+ * in 1/64 der Knopfhoehe knob. Hals, dann runder Kopf. */
+static const byte knobShape[17] = {
+    22, 19, 18, 18, 20, 26, 32, 36, 38, 39, 39, 38, 36, 32, 27, 20, 9
+};
+static sword    knob;                       /* Hoehe eines Knopfes in Punkten */
+static byte     kHalf[MAX_KNOB];            /* halbe Breite im Abstand d */
+static byte     kFrom[MAX_KNOB], kTo[MAX_KNOB]; /* umgekehrt: Abstaende je Zeile */
+
+/* Kanten der Spalten und Zeilen */
+#define COLX(c)     ((sword) ((sdword) (c) * PW / cols))
+#define ROWY(r)     ((sword) ((sdword) (r) * PH / rows))
+
+/* Zufall, der fuer dieselbe Kante immer gleich ausfaellt */
+static word
+EdgeHash(word a, word b, word dir)
+{
+    word h = a * 7919 + b * 104 + dir * 31337U + sSeed;
+
+    h ^= h >> 7;
+    h *= 40503U;
+    return h ^ (h >> 9);
+}
+
+/* Tabellen fuer die jetzige Groesse berechnen */
+static void
+InitKnobs(void)
+{
+    word  d, s, q, f, v;
+    sword cw = PW / cols, ch = PH / rows;
+
+    knob = ((cw < ch) ? cw : ch) * 24 / 100;
+    if (knob > MAX_KNOB - 1) knob = MAX_KNOB - 1;
+    if (knob < 4) knob = 4;
+    for (d = 0; d < (word) knob; d++) {
+        q = d * 256 / knob;                 /* 16 Abschnitte zu 16 */
+        f = q & 15;
+        q >>= 4;
+        v = knobShape[q] * (16 - f) + knobShape[q + 1] * f;
+        kHalf[d] = (byte) ((dword) v * knob / 1024);
+    }
+    for (s = 0; s < MAX_KNOB; s++) {
+        kFrom[s] = kTo[s] = 0;
+        for (d = 0; d < (word) knob; d++) {
+            if (kHalf[d] > s) {
+                /* Der kleine Bogen am Hals zaehlt nur, wenn er durchgeht */
+                if (d && kHalf[d - 1] <= s) kFrom[s] = (byte) d;
+                kTo[s] = (byte) (d + 1);
+            }
+        }
+    }
+}
+
+/* Abschnitt einer Zeile: von a bis vor b */
+typedef struct {
+    sword a, b;
+} Run;
+#define MAX_RUNS    6
+
+/* Loch von a bis b aus den Abschnitten stanzen */
+static word
+CutRun(Run *q, word n, sword a, sword b)
+{
+    word i;
+
+    for (i = 0; i < n; i++) {
+        if (q[i].b <= a || q[i].a >= b) continue;
+        if (q[i].a < a && q[i].b > b && n < MAX_RUNS) {
+            q[n].a = b;
+            q[n].b = q[i].b;
+            q[i].b = a;
+            return n + 1;
+        }
+        if (q[i].a >= a) q[i].a = b;
+        else q[i].b = a;
+    }
+    return n;
+}
+
+/***********************************************************************
+ *              PieceRow
+ ***********************************************************************
+ * ZWECK:       Welche Punkte der Bildzeile y gehoeren zu Teil p?
+ * PARAMETER:   q   hier kommen die Abschnitte hin (hoechstens MAX_RUNS)
+ * RUECKGABE:   Anzahl der Abschnitte
+ * HINWEIS:     An jeder inneren Kante sitzt ein Knopf. EdgeHash sagt, auf
+ *              welche Seite er zeigt und wie weit er verschoben ist.
+ ***********************************************************************/
+static word
+PieceRow(word p, sword y, Run *q)
+{
+    word  c = p % cols, r = p / cols, n = 0, h;
+    sword x0, x1, y0 = ROWY(r), y1 = ROWY(r + 1), s, m, d;
+
+    if (y < y0 - knob || y >= y1 + knob) return 0;
+    x0 = COLX(c);
+    x1 = COLX(c + 1);
+    if (y >= y0 && y < y1) {
+        q[0].a = x0;
+        q[0].b = x1;
+        n = 1;
+        if (c) {                            /* linker Rand */
+            h = EdgeHash(c - 1, r, 0);
+            s = y - ((y0 + y1) / 2 + ((sword) (h >> 4 & 15) - 8) * (y1 - y0) / 100);
+            if (s < 0) s = -s - 1;
+            if (s < MAX_KNOB && kTo[s]) {
+                if (h & 1) n = CutRun(q, n, x0 + kFrom[s], x0 + kTo[s]);
+                else if (!kFrom[s]) q[0].a = x0 - kTo[s];
+                else {
+                    q[n].a = x0 - kTo[s];
+                    q[n++].b = x0 - kFrom[s];
+                }
+            }
+        }
+        if (c + 1 < cols) {                 /* rechter Rand */
+            h = EdgeHash(c, r, 0);
+            s = y - ((y0 + y1) / 2 + ((sword) (h >> 4 & 15) - 8) * (y1 - y0) / 100);
+            if (s < 0) s = -s - 1;
+            if (s < MAX_KNOB && kTo[s]) {
+                if (!(h & 1)) n = CutRun(q, n, x1 - kTo[s], x1 - kFrom[s]);
+                else {
+                    for (d = 0; d < (sword) n; d++) if (q[d].b == x1) break;
+                    if (!kFrom[s] && d < (sword) n) q[d].b = x1 + kTo[s];
+                    else {
+                        q[n].a = x1 + kFrom[s];
+                        q[n++].b = x1 + kTo[s];
+                    }
+                }
+            }
+        }
+    }
+    if (r && y < y0 + knob) {               /* oberer Rand */
+        h = EdgeHash(c, r - 1, 1);
+        m = (x0 + x1) / 2 + ((sword) (h >> 4 & 15) - 8) * (x1 - x0) / 100;
+        d = (y >= y0) ? y - y0 : y0 - 1 - y;
+        s = kHalf[d];
+        if ((h & 1) && y >= y0) n = CutRun(q, n, m - s, m + s);
+        else if (!(h & 1) && y < y0) {
+            q[n].a = m - s;
+            q[n++].b = m + s;
+        }
+    }
+    if (r + 1 < rows && y >= y1 - knob) {   /* unterer Rand */
+        h = EdgeHash(c, r, 1);
+        m = (x0 + x1) / 2 + ((sword) (h >> 4 & 15) - 8) * (x1 - x0) / 100;
+        d = (y >= y1) ? y - y1 : y1 - 1 - y;
+        s = kHalf[d];
+        if (!(h & 1) && y < y1) n = CutRun(q, n, m - s, m + s);
+        else if ((h & 1) && y >= y1) {
+            q[n].a = m - s;
+            q[n++].b = m + s;
+        }
+    }
+    return n;
+}
+
+/* Gehoert Punkt x, y des Bildes zu Teil p? */
+static Boolean
+InPiece(word p, sword x, sword y)
+{
+    Run  q[MAX_RUNS];
+    word n = PieceRow(p, y, q);
+
+    while (n--) if (x >= q[n].a && x < q[n].b) return TRUE;
+    return FALSE;
+}
+
+/* Rechteck, in dem Teil p gerade liegt, mit Schatten */
+static void
+PieceBox(word p, Box *b)
+{
+    word c = p % cols, r = p / cols;
+
+    b->l = COLX(c) - knob + pc[p].x;
+    b->r = COLX(c + 1) + knob + pc[p].x + SHADOW;
+    b->t = ROWY(r) - knob + pc[p].y;
+    b->b = ROWY(r + 1) + knob + pc[p].y + SHADOW;
+}
+
+/***********************************************************************
+ *              Farben
+ ***********************************************************************/
+
+static byte     mapLight[256];              /* Lichtkante */
+static byte     mapShade[256];              /* Schatten */
+static byte     mapPale[256];               /* blasse Vorlage auf dem Tisch */
+static byte     map16[2][256];              /* zwei Standardfarben zum Mischen */
+
+#define P(r, g, b)  (40 + 36 * (r) + 6 * (g) + (b))
+#define COL_TABLE   P(1,2,2)                /* Tisch ohne Vorlage */
+
+/* Tabellen fuer alle 256 Farben; mit 16 Farben je Farbe die beiden
+ * Standardfarben suchen, die abwechselnd gesetzt am besten passen */
+static void
+InitMaps(void)
+{
+    word  i, a, b, g;
+    sword dr, dg, db;
+    dword best, q;
+
+    for (i = 0; i < 256; i++) {
+        mapLight[i] = NearCol((palR[i] + 255) / 2, (palG[i] + 255) / 2, (palB[i] + 255) / 2);
+        mapShade[i] = NearCol(palR[i] / 2, palG[i] / 2, palB[i] / 2);
+        g = (palR[i] + palG[i] * 2 + palB[i]) / 4;
+        mapPale[i] = (byte) (24 + g / 43);  /* Grautoene 24 .. 29 */
+        if (sRgb) continue;
+        best = 0xffffffffL;
+        for (a = 0; a < 16; a++) {
+            for (b = a; b < 16; b++) {
+                dr = (sword) (palR[a] + palR[b]) / 2 - palR[i];
+                dg = (sword) (palG[a] + palG[b]) / 2 - palG[i];
+                db = (sword) (palB[a] + palB[b]) / 2 - palB[i];
+                q = (dword) ((sdword) dr * dr * 3 + (sdword) dg * dg * 5 + (sdword) db * db * 2);
+                /* Farben, die sich stark unterscheiden, mischen sich
+                 * schlecht: lieber aehnliche nehmen */
+                dr = (sword) palR[a] - palR[b];
+                dg = (sword) palG[a] - palG[b];
+                db = (sword) palB[a] - palB[b];
+                q += (dword) ((sdword) dr * dr + (sdword) dg * dg * 2 + (sdword) db * db) / 5;
+                if (q < best) {
+                    best = q;
+                    map16[0][i] = (byte) a;
+                    map16[1][i] = (byte) b;
+                }
+            }
+        }
+    }
+}
+
+/***********************************************************************
+ *              Das Stueck, in das gerade gemalt wird
+ ***********************************************************************/
+
+static MemHandle sCanvas;                   /* Bitmap-Kopf und Punkte */
+static word     canvasMax;                  /* so viele Punkte passen hinein */
+static byte    *cvP;                        /* erster Punkt */
+static sword    cvL, cvT, cvR, cvB;         /* Rechteck, r/b ausschliesslich */
+static word     cvW;                        /* Bytes je Zeile */
+#define CVP(x, y)   (cvP + (word) ((y) - cvT) * cvW + (word) ((x) - cvL))
+
+/* Speicher fuer das Stueck besorgen. Ist gerade wenig frei, wird es
+ * kleiner; geht gar nichts, wird beim naechsten Tick alles noch einmal
+ * gezeichnet. RUECKGABE: FALSE = kein Speicher */
+static Boolean
+CanvasReady(void)
+{
+    if (sCanvas) return TRUE;
+    for (canvasMax = 48000U; canvasMax >= 6000; canvasMax /= 2) {
+        sCanvas = MemAlloc(canvasMax + sizeof(Bitmap), HF_SWAPABLE, 0);
+        if (sCanvas) return TRUE;
+    }
+    sFull = TRUE;
+    return FALSE;
+}
+
+/* Stueck beginnen; vorher CanvasReady */
+static void
+CanvasOpen(sword l, sword t, sword r, sword b)
+{
+    cvP = (byte *) MemLock(sCanvas) + sizeof(Bitmap);
+    cvL = l;
+    cvT = t;
+    cvR = r;
+    cvB = b;
+    cvW = r - l;
+}
+
+/* Fertiges Stueck zeigen; dx, dy = Lage des Bildes im Spielfeld */
+static void
+CanvasShow(sword dx, sword dy)
+{
+    Bitmap *bm = (Bitmap *) (cvP - sizeof(Bitmap));
+    byte   *s, *d;
+    word    n, y;
+
+    bm->B_width = cvW;
+    bm->B_height = cvB - cvT;
+    bm->B_compact = BMC_UNCOMPACTED;
+    bm->B_type = BMF_8BIT;
+    if (!sRgb) {                            /* zwei Punkte in ein Byte */
+        bm->B_type = BMF_4BIT;
+        s = d = cvP;
+        for (y = cvT; y != (word) cvB; y++) {
+            const byte *m0 = map16[y & 1], *m1 = map16[~y & 1];
+            for (n = cvW / 2; n; n--) {
+                *d++ = (m0[s[0]] << 4) | m1[s[1]];
+                s += 2;
+            }
+        }
+    }
+    GrDrawBitmap(curGs, cvL + dx, cvT + dy, bm, 0);
+    MemUnlock(sCanvas);
+}
+
+static void
+CanvasFree(void)
+{
+    if (sCanvas) MemFree(sCanvas);
+    sCanvas = NullHandle;
+}
+
+/* ---------- Zeilen des grossen Bildes ---------- */
+
+static word     lockedBand = 0xffff;
+static byte    *lockedP;
+
+/* Zeiger auf Bildzeile y; der Streifen bleibt bis RowsDone gesperrt */
+static const byte *
+PicRow(sword y)
+{
+    word n = (word) y / bandH;
+
+    if (n != lockedBand) {
+        if (lockedBand != 0xffff) MemUnlock(sBand[lockedBand]);
+        lockedBand = n;
+        lockedP = (byte *) MemLock(sBand[n]);
+    }
+    return lockedP + ((word) y - n * bandH) * PW;
+}
+
+static void
+RowsDone(void)
+{
+    if (lockedBand != 0xffff) MemUnlock(sBand[lockedBand]);
+    lockedBand = 0xffff;
+}
+
+/***********************************************************************
+ *              Teile malen
+ ***********************************************************************/
+
+/* Abschnitt a bis b, verschoben um dx, in der Stueckzeile d durch t
+ * schicken. Was ausserhalb liegt, faellt weg. */
+static void
+MapSpan(byte *d, sword a, sword b, const byte *t)
+{
+    if (a < cvL) a = cvL;
+    if (b > cvR) b = cvR;
+    if (a < b) MapBytes(d + (a - cvL), t, b - a);
+}
+
+/* Was in q liegt, aber nicht in o, durch t schicken: obere oder untere
+ * Kante eines Teils */
+static void
+MapEdge(byte *d, const Run *q, word n, const Run *o, word m, sword dx, const byte *t)
+{
+    word  i;
+    sword a, b, next;
+
+    for (; n; n--, q++) {
+        a = q->a;
+        while (a < q->b) {
+            next = q->b;                    /* bis hier ist frei */
+            b = a;
+            for (i = 0; i < m; i++) {
+                if (o[i].a <= a && o[i].b > a) b = o[i].b;
+                else if (o[i].a > a && o[i].a < next) next = o[i].a;
+            }
+            if (b > a) {                    /* a liegt in o: ueberspringen */
+                a = b;
+                continue;
+            }
+            MapSpan(d, a + dx, next + dx, t);
+            a = next;
+        }
+    }
+}
+
+/***********************************************************************
+ *              DrawPiece
+ ***********************************************************************
+ * ZWECK:       Teil p in das Stueck malen, wo es gerade liegt.
+ * PARAMETER:   loose   TRUE = liegt lose: mit Schatten, Licht- und
+ *                      dunkler Kante; sonst nur mit feiner Fuge
+ ***********************************************************************/
+static void
+DrawPiece(word p, Boolean loose)
+{
+    static Run  run[3][MAX_RUNS];           /* vorige, diese, naechste Zeile */
+    word        num[3], i, a, b, c;
+    sword       dx = pc[p].x, dy = pc[p].y, y, t, e, l, r;
+    byte       *d;
+    const byte *s;
+    Box         bx;
+    Run        *q;
+
+    PieceBox(p, &bx);
+    if (bx.l >= cvR || bx.r <= cvL || bx.t >= cvB || bx.b <= cvT) return;
+    t = (bx.t > cvT) ? bx.t : cvT;
+    e = (bx.b < cvB) ? bx.b : cvB;
+    if (loose) {                            /* zuerst der Schatten */
+        for (y = t; y < e; y++) {
+            q = run[0];
+            d = CVP(cvL, y);
+            for (i = PieceRow(p, y - dy - SHADOW, q); i; i--, q++) {
+                MapSpan(d, q->a + dx + SHADOW, q->b + dx + SHADOW, mapShade);
+            }
+        }
+        if (bx.b - SHADOW < e) e = bx.b - SHADOW;
+    }
+    a = 0;
+    b = 1;
+    c = 2;
+    num[a] = PieceRow(p, t - dy - 1, run[a]);
+    num[b] = PieceRow(p, t - dy, run[b]);
+    for (y = t; y < e; y++) {
+        num[c] = PieceRow(p, y - dy + 1, run[c]);
+        if (num[b]) {
+            d = CVP(cvL, y);
+            s = PicRow(y - dy);
+            for (i = 0, q = run[b]; i < num[b]; i++, q++) {
+                l = q->a + dx;
+                r = q->b + dx;
+                if (l < cvL) l = cvL;
+                if (r > cvR) r = cvR;
+                if (l >= r) continue;
+                CopyFwd(d + (l - cvL), s + (l - dx), r - l);
+            }
+            if (loose) {
+                for (i = 0, q = run[b]; i < num[b]; i++, q++) {
+                    MapSpan(d, q->a + dx, q->a + dx + 1, mapLight);
+                    MapSpan(d, q->b + dx - 1, q->b + dx, mapShade);
+                }
+                MapEdge(d, run[b], num[b], run[a], num[a], dx, mapLight);
+                MapEdge(d, run[b], num[b], run[c], num[c], dx, mapShade);
+            } else {
+                for (i = 0, q = run[b]; i < num[b]; i++, q++) {
+                    if (q->a > 0) MapSpan(d, q->a, q->a + 1, palDark);
+                }
+                if (y) MapEdge(d, run[b], num[b], run[a], num[a], 0, palDark);
+            }
+        }
+        i = a;
+        a = b;
+        b = c;
+        c = i;
+    }
+}
+
+/* ---------- Was ueber dem Bild schwebt ---------- */
+
+/* Ganzzahlige Wurzel */
+static sword
+Root(dword v)
+{
+    word r = 0, bit;
+
+    for (bit = 0x200; bit; bit >>= 1) {
+        if ((dword) (r + bit) * (r + bit) <= v) r += bit;
+    }
+    return (sword) r;
+}
+
+/* Roter Ring um eine gefundene Figur, w Punkte dick */
+static void
+DrawRing(sword cx, sword cy, sword ro, sword w, byte col)
+{
+    sword y, a, b, ri = ro - w, l, r, k;
+    dword q;
+
+    for (y = (cy - ro > cvT) ? cy - ro : cvT; y <= cy + ro && y < cvB; y++) {
+        q = (dword) ((sdword) (y - cy) * (y - cy));
+        a = Root((dword) ((sdword) ro * ro) - q);
+        b = (q < (dword) ((sdword) ri * ri)) ? Root((dword) ((sdword) ri * ri) - q) : 0;
+        for (k = 0; k < 2; k++) {           /* linke und rechte Haelfte */
+            l = k ? cx + b : cx - a;
+            r = k ? cx + a : cx - b;
+            if (l < cvL) l = cvL;
+            if (r > cvR) r = cvR;
+            if (l < r) FillBytes(CVP(l, y), col, r - l);
+        }
+    }
+}
+
+/* Flocken: 8 x 8 Punkte, ein Bit je Punkt */
+static const byte flakeBits[7][8] = {
+    { 0x00, 0x18, 0x3c, 0x7e, 0x7e, 0x3c, 0x18, 0x00 },     /* gross */
+    { 0x00, 0x00, 0x18, 0x3c, 0x3c, 0x18, 0x00, 0x00 },     /* klein */
+    { 0x00, 0x00, 0x0c, 0x3e, 0x7e, 0x78, 0x00, 0x00 },     /* Bluetenblatt */
+    { 0x18, 0x3c, 0x3c, 0x7e, 0x3c, 0x3c, 0x18, 0x08 },     /* Laub, hoch */
+    { 0x00, 0x10, 0x7c, 0xff, 0x7e, 0x18, 0x00, 0x00 },     /* Laub, quer */
+    { 0x7e, 0x7e, 0x7e, 0x7e, 0x00, 0x00, 0x00, 0x00 },     /* Konfetti */
+    { 0x10, 0x18, 0x38, 0x3c, 0x7c, 0x7e, 0x3c, 0x18 }      /* Flamme */
+};
+
+static void
+DrawFlake(const Flake *f)
+{
+    sword x0 = f->x >> 4, y0 = f->y >> 4, x, y;
+    byte  m;
+
+    if (x0 >= cvR || x0 + 8 <= cvL || y0 >= cvB || y0 + 8 <= cvT) return;
+    for (y = 0; y < 8; y++) {
+        if (y0 + y < cvT || y0 + y >= cvB) continue;
+        m = flakeBits[f->shape][y];
+        for (x = x0; m; x++, m <<= 1) {
+            if ((m & 0x80) && x >= cvL && x < cvR) *CVP(x, y0 + y) = f->col;
+        }
+    }
+}
+
+/***********************************************************************
+ *              Compose
+ ***********************************************************************
+ * ZWECK:       Ein Rechteck des Bildes (0,0 = seine linke obere Ecke)
+ *              mit allem, was darauf liegt, zusammensetzen und zeigen.
+ * HINWEIS:     Grosse Rechtecke werden in Streifen zerlegt.
+ ***********************************************************************/
+static void
+Compose(sword l, sword t, sword r, sword b)
+{
+    sword y, e, step;
+    word  i, k;
+    byte *d;
+
+    if (l < 0) l = 0;
+    if (t < 0) t = 0;
+    if (r > PW) r = PW;
+    if (b > PH) b = PH;
+    l &= ~1;                                /* gerade Breite: CanvasShow */
+    r = (r + 1) & ~1;                       /* PW ist gerade */
+    if (l >= r || t >= b || !CanvasReady()) return;
+    step = canvasMax / (word) (r - l);
+    for (; t < b; t = e) {
+        e = (t + step < b) ? t + step : b;
+        CanvasOpen(l, t, r, e);
+        for (y = t; y < e; y++) {
+            d = CVP(l, y);
+            if (!sBand[0] || (word) y / bandH >= sPainted) {
+                FillBytes(d, COL_TABLE, cvW);
+            } else if (sMode != M_PUZZLE || sPeek) {
+                CopyFwd(d, PicRow(y) + l, cvW);
+            } else if (sOpts & OPT_GHOST) {
+                CopyFwd(d, PicRow(y) + l, cvW);
+                MapBytes(d, mapPale, cvW);
+            } else {
+                FillBytes(d, COL_TABLE, cvW);
+            }
+        }
+        if (sMode == M_PUZZLE && !sPeek) {
+            for (i = 0; i < numPc; i++) if (pc[i].state == PS_FIXED) DrawPiece(i, FALSE);
+            for (i = 0; i < numLoose; i++) DrawPiece(order[i], TRUE);
+        }
+        RowsDone();
+        if (sMode == M_SEARCH || sMode == M_FOUND) {
+            for (k = 0; k < numFind; k++) {
+                if (!(sFound & (1 << k)) && !(sTipT && k == sWant && (sTipT & 8))) continue;
+                DrawRing((find[k].l + find[k].r) / 2, (find[k].t + find[k].b) / 2,
+                         findR[k], 3, (sFound & (1 << k)) ? P(5,0,0) : P(5,5,0));
+            }
+        }
+        if (sSweep >= 0) {                  /* Lichtstreif */
+            for (y = t; y < e; y++) MapSpan(CVP(l, y), sSweep, sSweep + SWEEP_W, mapLight);
+        }
+        if (sFlakesOn) for (i = 0; i < NUM_FLAKES; i++) DrawFlake(&flake[i]);
+        CanvasShow(picX, picY);
+    }
+}
+
+/* Kleines Bild der Auswahl zeigen, an x, y des Spielfelds */
+static void
+ShowThumb(word n, sword x, sword y)
+{
+    sword t, e, step;
+
+    if (!CanvasReady()) return;
+    step = canvasMax / (word) thW;
+    for (t = 0; t < thH; t = e) {
+        e = (t + step < thH) ? t + step : thH;
+        CanvasOpen(0, t, thW, e);
+        if (sThumb[n]) {
+            CopyFwd(cvP, (byte *) MemLock(sThumb[n]) + (word) t * thW, cvW * (word) (e - t));
+            MemUnlock(sThumb[n]);
+        } else {
+            FillBytes(cvP, COL_TABLE, cvW * (word) (e - t));
+        }
+        CanvasShow(x, y);
+    }
+}
+
+/* Gesuchte Figur k zeigen, size x size Punkte auf der Leiste */
+static void
+ShowIcon(word k, sword x, sword y, sword size)
+{
+    if (!CanvasReady()) return;
+    CanvasOpen(0, 0, size, size);
+    FillBytes(cvP, 31, size * size);        /* weiss */
+    PaintIcon(k, cvP, size);
+    CanvasShow(x, y);
+}
+
+/***********************************************************************
+ *              Was hat sich geaendert?
+ ***********************************************************************/
+
+#define MAX_DIRTY   48
+static Box      dirty[MAX_DIRTY];
+static word     numDirty;
+
+/* Rechteck zum Neuzeichnen vormerken; ueberlappende zusammenfassen */
+static void
+Dirty(sword l, sword t, sword r, sword b)
+{
+    word i;
+    Box *q;
+
+    for (i = 0; i < numDirty; i++) {
+        q = &dirty[i];
+        if ((l < q->r && q->l < r && t < q->b && q->t < b) || i == MAX_DIRTY - 1) {
+            if (q->l < l) l = q->l;
+            if (q->t < t) t = q->t;
+            if (q->r > r) r = q->r;
+            if (q->b > b) b = q->b;
+            *q = dirty[--numDirty];
+            i = (word) -1;                  /* von vorn: jetzt groesser */
+        }
+    }
+    q = &dirty[numDirty++];
+    q->l = l;
+    q->t = t;
+    q->r = r;
+    q->b = b;
+}
+
+static void
+DirtyPiece(word p)
+{
+    Box b;
+
+    PieceBox(p, &b);
+    Dirty(b.l, b.t, b.r, b.b);
+}
+
+#define DirtyAll()  Dirty(0, 0, PW, PH)
+
+#pragma code_seg()

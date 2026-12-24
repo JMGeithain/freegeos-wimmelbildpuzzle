@@ -1,0 +1,374 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Wimmelbildpuzzle 1.0 fuer FreeGEOS
+ *  DATEI:     wbleiste.goh  -  Leiste, Knoepfe und Bildauswahl
+ *
+ *  Was Schrift enthaelt, zeichnet GEOS direkt, in der Systemschrift
+ *  Berkeley.
+ *
+ ***********************************************************************/
+
+#pragma code_seg("HudCode")
+
+/* Farben der Leiste (Standardfarben, gibt es auf jedem Bildschirm) */
+#define CL_BAR      C_LIGHT_GRAY
+#define CL_DARK     C_DARK_GRAY
+
+static void
+Fill(word col, sword l, sword t, sword r, sword b)
+{
+    if (l >= r || t >= b) return;
+    GrSetAreaColor(curGs, CF_INDEX, col, 0, 0);
+    GrFillRect(curGs, l, t, r, b);
+}
+
+/* ---------- Text ---------- */
+
+static char  tBuf[90];                  /* hier werden Texte zusammengesetzt */
+static word  tLen;
+
+static void
+TNew(void)
+{
+    tLen = 0;
+    tBuf[0] = 0;
+}
+
+static void
+TStr(const char *s)
+{
+    while (*s && tLen < sizeof(tBuf) - 1) tBuf[tLen++] = *s++;
+    tBuf[tLen] = 0;
+}
+
+static void
+TNum(word v)
+{
+    char d[6];
+    word n = 5;
+
+    d[5] = 0;
+    do {
+        d[--n] = (char) ('0' + v % 10);
+        v /= 10;
+    } while (v);
+    TStr(d + n);
+}
+
+/* Zeit in Sekunden als Minuten:Sekunden */
+static void
+TTime(word s)
+{
+    TNum(s / 60);
+    TStr((s % 60 < 10) ? ":0" : ":");
+    TNum(s % 60);
+}
+
+static void
+Font(word size, word col)
+{
+    GrSetFont(curGs, FID_BERKELEY, MakeWWFixed(size));
+    GrSetTextColor(curGs, CF_INDEX, col, 0, 0);
+}
+
+/* tBuf zeichnen: ab x oder um x zentriert */
+static void
+TDraw(Boolean mid, sword x, sword y)
+{
+    if (mid) x -= (sword) GrTextWidth(curGs, tBuf, tLen) / 2;
+    GrDrawText(curGs, x, y, tBuf, tLen);
+}
+
+/* tBuf kuerzen, bis er in die Breite passt */
+static void
+TFit(sword width)
+{
+    while (tLen > 1 && (sword) GrTextWidth(curGs, tBuf, tLen) > width) {
+        tBuf[--tLen] = 0;
+    }
+}
+
+/***********************************************************************
+ *              Knoepfe
+ ***********************************************************************/
+
+/* Welche Knoepfe es gibt, haengt vom Spielzustand ab: SetButtons */
+typedef struct {
+    sword l, t, r, b;
+    byte  id;                           /* B_... */
+    optr  text;                         /* NullOptr: Anzahl der Teile */
+    word  num;
+} Knopf;
+#define MAX_BTN     8
+static Knopf btn[MAX_BTN];
+static word   numBtn;
+
+static void
+AddButton(sword l, sword t, sword w, byte id, optr text, word num)
+{
+    Knopf *b = &btn[numBtn++];
+
+    b->l = l;
+    b->t = t;
+    b->r = l + w;
+    b->b = t + BTN_H;
+    b->id = id;
+    b->text = text;
+    b->num = num;
+}
+
+/* Knoepfe fuer den jetzigen Zustand anordnen */
+static void
+SetButtons(void)
+{
+    sword x = W - 8, y = (barH - BTN_H) / 2, w, dx;
+    word  i;
+
+    numBtn = 0;
+    if (sMode == M_GALLERY) {
+        y = H - footH + (footH - BTN_H) / 2;
+        dx = (W < 700) ? 40 : 48;
+        x = (W < 700) ? 60 : 84;
+        for (i = 0; i < NUM_GRIDS; i++) {
+            AddButton(x, y, dx - 4, (byte) (B_GRID + i), NullOptr, grid[i][0] * grid[i][1]);
+            x += dx;
+        }
+        w = (W < 700) ? 82 : 104;
+        AddButton(W - 8 - 2 * w - 4, y, w, B_PUZZLE, @StrPuzzle, 0);
+        AddButton(W - 8 - w, y, w, B_SEARCH, @StrSuchbild, 0);
+        if (sHalf) AddButton(W - 8 - w * 3 / 2, (barH - BTN_H) / 2, w * 3 / 2, B_RESUME, @StrWeiter, 0);
+        return;
+    }
+    w = (W < 700) ? 74 : 92;
+#define NEXT(id, text)  { x -= w; AddButton(x, y, w, id, text, 0); x -= 4; }
+    NEXT(B_GALLERY, @StrBilder);
+    if (sMode == M_PUZZLE) {
+        NEXT(B_TIP, @StrTipp);
+        NEXT(B_PEEK, @StrVorlage);
+    } else if (sMode == M_SEARCH) {
+        NEXT(B_TIP, @StrTipp);
+    } else if (sMode == M_DONE) {
+        NEXT(B_SEARCH, @StrSuchbild);
+    } else if (sMode == M_FOUND) {
+        NEXT(B_PUZZLE, @StrPuzzle);
+    } else if (sMode == M_SHOW) {
+        NEXT(B_GO, @StrLos);
+    }
+}
+
+/* Ist Knopf id eingerastet? */
+static Boolean
+IsDown(byte id)
+{
+    if (id == sBtnDown) return TRUE;
+    if (id == B_PEEK) return sPeek;
+    if (sMode != M_GALLERY) return FALSE;
+    if (id == B_PUZZLE) return !sWantSearch;
+    if (id == B_SEARCH) return sWantSearch;
+    return id == B_GRID + sGrid;
+}
+
+static void
+PaintButton(const Knopf *b)
+{
+    Boolean down = IsDown(b->id);
+    /* Beim Suchbild ist die Anzahl der Teile ohne Bedeutung: grau */
+    Boolean off = sMode == M_GALLERY && sWantSearch && b->text == NullOptr;
+
+    Fill(C_BLACK, b->l, b->t, b->r, b->b);
+    Fill(down ? CL_DARK : C_WHITE, b->l + 1, b->t + 1, b->r - 1, b->b - 1);
+    Fill(down ? C_WHITE : CL_DARK, b->l + 2, b->t + 2, b->r - 1, b->b - 1);
+    Fill(down && !off ? C_YELLOW : CL_BAR, b->l + 2, b->t + 2, b->r - 2, b->b - 2);
+    Font(12, off ? CL_DARK : C_BLACK);
+    TNew();
+    if (b->text) TStr(STR(b->text));
+    else TNum(b->num);
+    TDraw(TRUE, (b->l + b->r) / 2 + (down ? 1 : 0), b->t + (BTN_H - 14) / 2 + (down ? 1 : 0));
+}
+
+/***********************************************************************
+ *              Leiste oben
+ ***********************************************************************/
+
+/* Mitteilung fuer den jetzigen Zustand in tBuf */
+static void
+BarText(void)
+{
+    TNew();
+    if (sMode == M_GALLERY) {
+        TStr(STR(sNoMem ? @StrSpeicher : @StrWelches));
+        return;
+    }
+    if (sMode != M_SEARCH) {
+        TStr(STR(picName[sPic]));
+        TStr(": ");
+    }
+    switch (sMode) {
+    case M_PAINT:   TStr(STR(@StrEntsteht)); break;
+    case M_SHOW:    TStr(STR(@StrSchau)); break;
+    case M_PUZZLE:
+        TNum(numFixed);
+        TStr(STR(@StrVon));
+        TNum(numPc);
+        TStr(STR(@StrTeilen));
+        break;
+    case M_DONE:
+        TStr(STR(@StrGeschafft));
+        TNum(numPc);
+        TStr(STR(@StrTeileIn));
+        TTime(sSecs);
+        if (sTips) {
+            TStr(", ");
+            TNum(sTips);
+            TStr(STR(sTips == 1 ? @StrMitTipp : @StrMitTipps));
+        }
+        break;
+    case M_SEARCH:
+        TStr(STR(@StrFinde));
+        TStr(STR(findName[sPic][sWant]));
+        TStr("!  (");
+        TNum(numFound + 1);
+        TStr(STR(@StrVon));
+        TNum(numFind);
+        TStr(")");
+        break;
+    case M_FOUND:
+        TStr(STR(@StrAlles));
+        TTime(sSecs);
+        break;
+    }
+}
+
+static void
+PaintBar(void)
+{
+    word  i;
+    sword x = 10, r = W;
+
+    Fill(CL_BAR, 0, 0, W, barH - 1);
+    Fill(C_WHITE, 0, 0, W, 1);
+    Fill(C_BLACK, 0, barH - 1, W, barH);
+    for (i = 0; i < numBtn; i++) {
+        if (btn[i].t < barH) {
+            PaintButton(&btn[i]);
+            if (btn[i].l < r) r = btn[i].l;
+        }
+    }
+    if (sMode == M_SEARCH) {                /* links die gesuchte Figur */
+        i = (barH - 5) & ~1;
+        Fill(C_BLACK, 7, 1, 9 + i, 3 + i);
+        ShowIcon(sWant, 8, 2, i);
+        x = 18 + i;
+    }
+    BarText();
+    Font((W < 700) ? 12 : 14, (sMode == M_DONE || sMode == M_FOUND) ? C_RED : C_BLACK);
+    TFit(r - x - 6);
+    TDraw(FALSE, x, (barH - 17) / 2);
+}
+
+/***********************************************************************
+ *              Bildauswahl
+ ***********************************************************************/
+
+/* Feld n: linke obere Ecke des kleinen Bildes */
+static void
+ThumbPos(word n, sword *x, sword *y)
+{
+    sword cw = W / GAL_COLS, ch = (H - barH - footH) / GAL_ROWS;
+
+    *x = (sword) (n % GAL_COLS) * cw + (cw - thW) / 2;
+    *y = barH + (sword) (n / GAL_COLS) * ch + (ch - thH - 20) / 2 + 2;
+}
+
+/* Goldener Stern fuer ein geloestes Puzzle */
+static void
+Star(sword cx, sword cy)
+{
+    static const sbyte form[20] = {
+        0, -7, 2, -2, 7, -2, 3, 1, 4, 6, 0, 3, -4, 6, -3, 1, -7, -2, -2, -2
+    };
+    Point p[10];
+    word  i;
+
+    for (i = 0; i < 10; i++) {
+        p[i].P_x = cx + form[i * 2];
+        p[i].P_y = cy + form[i * 2 + 1];
+    }
+    GrSetAreaColor(curGs, CF_INDEX, C_YELLOW, 0, 0);
+    GrFillPolygon(curGs, ODD_EVEN, p, 10);
+    GrSetLineColor(curGs, CF_INDEX, C_BLACK, 0, 0);
+    GrDrawPolygon(curGs, p, 10);
+}
+
+/* Ein Feld der Auswahl: Rahmen, Bild, Name, Auszeichnungen */
+static void
+PaintCell(word n)
+{
+    sword x, y, w, i;
+
+    ThumbPos(n, &x, &y);
+    i = (n == sSel) ? 4 : 2;
+    Fill(CL_GROUND, x - 5, y - 5, x + thW + 5, y + thH + 20);
+    Fill(n == sSel ? C_YELLOW : C_BLACK, x - i, y - i, x + thW + i, y + thH + i);
+    ShowThumb(n, x, y);
+    Font(12, n == sSel ? C_YELLOW : C_WHITE);
+    TNew();
+    TStr(STR(picName[n]));
+    w = (sword) GrTextWidth(curGs, tBuf, tLen);
+    TDraw(TRUE, x + thW / 2, y + thH + 5);
+    x += thW / 2 + w / 2 + 14;
+    if (sDone[n] & DONE_PUZZLE) {
+        Star(x, y + thH + 12);
+        x += 18;
+    }
+    if (sDone[n] & DONE_SEARCH) {           /* roter Ring: Suchbild geloest */
+        GrSetAreaColor(curGs, CF_INDEX, C_LIGHT_RED, 0, 0);
+        GrFillEllipse(curGs, x - 6, y + thH + 6, x + 6, y + thH + 18);
+        GrSetAreaColor(curGs, CF_INDEX, CL_GROUND, 0, 0);
+        GrFillEllipse(curGs, x - 3, y + thH + 9, x + 3, y + thH + 15);
+    }
+}
+
+static void
+PaintFoot(void)
+{
+    word i;
+
+    Fill(CL_BAR, 0, H - footH, W, H);
+    Fill(C_BLACK, 0, H - footH, W, H - footH + 1);
+    for (i = 0; i < numBtn; i++) if (btn[i].t > barH) PaintButton(&btn[i]);
+    Font(12, sWantSearch ? CL_DARK : C_BLACK);
+    TNew();
+    TStr(STR(@StrTeile));
+    TDraw(FALSE, 10, H - footH + (footH - 14) / 2);
+}
+
+/***********************************************************************
+ *              PaintAll
+ ***********************************************************************
+ * ZWECK:       Alles neu zeichnen, was das Rechteck l, t, r, b beruehrt.
+ ***********************************************************************/
+static void
+PaintAll(sword l, sword t, sword r, sword b)
+{
+    word i;
+
+    SetButtons();
+    if (sMode == M_GALLERY) {
+        if (b > barH && t < H - footH) {
+            Fill(CL_GROUND, 0, barH, W, H - footH);
+            for (i = 0; i < NUM_PICS; i++) PaintCell(i);
+        }
+        if (b >= H - footH) PaintFoot();
+    } else if (b > barH) {
+        /* Raender, falls das Bild nicht das ganze Fenster fuellt */
+        Fill(CL_GROUND, 0, barH, picX, H);
+        Fill(CL_GROUND, picX + PW, barH, W, H);
+        Fill(CL_GROUND, picX, barH, picX + PW, picY);
+        Fill(CL_GROUND, picX, picY + PH, picX + PW, H);
+        Compose(l - picX, t - picY, r - picX, b - picY);
+    }
+    if (t < barH) PaintBar();
+}
+
+#pragma code_seg()

@@ -1,0 +1,35 @@
+WIMMELBILDPUZZLE HILFE  (Vorschlag, Text fÅr GeoWrite; Kontext "TOC";
+Dateiname der Hilfe: Wimmelbild Hilfe)
+
+WORUM GEHT ES?
+Zwîlf Wimmelbilder fÅhren durch das Jahr: Advent, Weihnachten, Winter,
+Ostern, FrÅhling, Himmelfahrt, Pfingsten, Sommer, Kirchweih, Erntedank,
+Herbst und Martinstag. Jedes Bild kannst du puzzeln oder als Suchbild
+spielen.
+
+EIN BILD AUSSUCHEN
+Stell unten "Puzzle" oder "Suchbild" ein, beim Puzzle auch die Anzahl der
+Teile. Dann klick auf ein Bild. Es wird gro· gemalt, und du kannst es in
+Ruhe ansehen. Ein Klick darauf, und es geht los.
+
+PUZZELN
+Zieh die Teile mit der Maus an ihren Platz. Liegt ein Teil fast richtig,
+rutscht es von selbst hinein und bleibt fest. Danach kommt ein neues auf
+den Tisch. "Vorlage" zeigt das fertige Bild, "Tipp" legt ein Teil fÅr dich.
+
+SUCHEN
+Oben links steht, welche Figur du finden sollst. Klick im Bild darauf. Bei
+"Tipp" blinkt kurz ein gelber Ring um sie. In jedem Bild ist auch eine
+kleine Maus versteckt.
+
+UNTERBRECHEN
+Mit "Bilder" kommst du zur Auswahl. "Weiterpuzzeln" fÅhrt zurÅck zum
+angefangenen Puzzle, auch nach dem nÑchsten Start.
+
+STERNE UND RINGE
+Ein Stern unter einem Bild: Puzzle gelîst. Ein roter Ring: alle Figuren
+gefunden. Lîschen lassen sie sich unter Optionen.
+
+OPTIONEN
+Tîne, blasse Vorlage auf dem Tisch, Randteile zuerst, Anzahl der losen
+Teile auf dem Tisch, Sterne lîschen.

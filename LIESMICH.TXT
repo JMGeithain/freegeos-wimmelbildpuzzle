@@ -1,0 +1,24 @@
+WIMMELBILDPUZZLE 1.0 FöR FREEGEOS
+=================================
+
+Zwîlf gro·e Wimmelbilder durch das Jahr, vom Advent bis zum Martinstag.
+Jedes ist Puzzle (12 bis 150 Teile) und Suchbild.
+
+INSTALLATION
+  WIMMEL.GEO in den Ordner WORLD der FreeGEOS-Installation kopieren
+  und im GeoManager "Wimmelbildpuzzle" îffnen.
+  WIMMELEC.GEO ist die FehlerprÅf-Version.
+
+BEDIENUNG
+  Teil ziehen                legen; richtig liegende rasten ein
+  Klick (Suchbild)           auf die Figur, die oben links steht
+  L, Leertaste               Vorlage zeigen
+  H                          Tipp
+  B, Esc                     Bildauswahl
+  Pfeiltasten, Eingabe       Bild auswÑhlen
+  V                          volle Fenstergrî·e ein/aus
+  T                          Tîne ein/aus
+
+GEOS.INI  [Wimmelbildpuzzle]  Optionen, Sterne, angefangenes Puzzle
+
+2026 (c) by Mîllerjaner - Johannes Mîller, Syhra

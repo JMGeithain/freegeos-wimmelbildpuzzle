@@ -1,0 +1,208 @@
+/***********************************************************************
+ *
+ *  PROJEKT:   Wimmelbildpuzzle 1.0 fuer FreeGEOS
+ *  DATEI:     wbbild.goh  -  das fertige Bild im Speicher
+ *
+ *  Das grosse Bild ist zu gross fuer einen Speicherblock. Es liegt in
+ *  Streifen von bandH Zeilen, die GEOS bei Bedarf auslagern darf. Jeder
+ *  Tick malt einen Streifen (PaintBand); so waechst das Bild sichtbar,
+ *  und GEOS bleibt bedienbar. Dasselbe Zeichenwerk (wbmal.goh) malt auch
+ *  die kleinen Bilder der Auswahl und die gesuchte Figur in der Leiste.
+ *
+ ***********************************************************************/
+
+#pragma code_seg("PaintCode")
+
+#define MAX_BANDS   90
+static MemHandle sBand[MAX_BANDS];          /* die Streifen */
+static word     bandH = 32;                 /* Zeilen je Streifen */
+static word     numBands;
+static MemHandle sThumb[NUM_PICS];          /* kleine Bilder, thW x thH */
+
+/* Erste und letzte Zeile jeder Figur, damit sie nur in den Streifen gemalt
+ * wird, in denen etwas von ihr zu sehen ist */
+static sword    objT[MAX_OBJS], objB[MAX_OBJS];
+
+/* Das Bild pic: Block sperren und zerlegen */
+static const Grad *pGrad;
+static const Obj  *pObj;
+static word     nGrad, nObj;
+
+static void
+LockPic(word pic)
+{
+    const word *p;
+
+    MemLock(OptrToHandle(picTab[pic]));
+    p = (const word *) LMemDeref(picTab[pic]);
+    nGrad = p[0];
+    nObj = p[1];
+    pGrad = (const Grad *) (p + 2);
+    pObj = (const Obj *) (pGrad + nGrad);
+}
+#define UnlockPic(pic)  MemUnlock(OptrToHandle(picTab[pic]))
+
+/* Symbol n sperren; danach UnlockSym(n) */
+static const byte *
+LockSym(word n)
+{
+    optr o = symTab[symBlock[n]];
+
+    MemLock(OptrToHandle(o));
+    return (const byte *) LMemDeref(o) + symPos[n];
+}
+#define UnlockSym(n)    MemUnlock(OptrToHandle(symTab[symBlock[n]]))
+
+/* Ziel des Zeichenwerks festlegen: Zeilen t bis b eines Bildes sw x sh */
+static void
+SetTarget(byte *p, word w, sword t, sword b, word sw, word sh)
+{
+    tg.p = p;
+    tg.w = w;
+    tg.t = t;
+    tg.b = b;
+    tg.ox = tg.oy = 0;
+    tg.sw = sw;
+    tg.sh = sh;
+}
+
+/* Alle Figuren des gesperrten Bildes in tg malen */
+static void
+DrawObjs(Boolean known)
+{
+    word        i;
+    const Obj  *o = pObj;
+    const byte *s;
+
+    for (i = 0; i < nObj; i++, o++) {
+        if (known && (objB[i] < tg.t || objT[i] >= tg.b)) continue;
+        s = LockSym(o->sym);
+        if (PlaceObj(o, s)) DrawObj(o, s);
+        UnlockSym(o->sym);
+    }
+}
+
+static void
+FreeBands(void)
+{
+    word i;
+
+    for (i = 0; i < MAX_BANDS; i++) {
+        if (sBand[i]) MemFree(sBand[i]);
+        sBand[i] = NullHandle;
+    }
+    numBands = 0;
+}
+
+/***********************************************************************
+ *              StartPaint
+ ***********************************************************************
+ * ZWECK:       Das grosse Bild sPic in der Groesse PW x PH beginnen:
+ *              Streifen bestellen, Lage aller Figuren berechnen, die
+ *              Rechtecke der gesuchten Figuren merken.
+ * RUECKGABE:   FALSE = nicht genug Speicher
+ ***********************************************************************/
+static Boolean
+StartPaint(void)
+{
+    word        i, k;
+    sword       h, w;
+    const Obj  *o;
+    const byte *s;
+
+    FreeBands();
+    bandH = (PW > 1900) ? 24 : 32;
+    numBands = (PH + bandH - 1) / bandH;
+    for (i = 0; i < numBands; i++) {
+        sBand[i] = MemAlloc(PW * bandH, HF_SWAPABLE, 0);
+        if (!sBand[i]) {
+            FreeBands();
+            return FALSE;
+        }
+    }
+    LockPic(sPic);
+    SetTarget(NULL, PW, -2000, 2000, PW, PH);
+    for (i = 0, o = pObj; i < nObj; i++, o++) {
+        s = LockSym(o->sym);
+        PlaceObj(o, s);
+        h = Mul6(s[7], oKy) + 16;
+        w = Mul6(s[6], (oKx < 0) ? -oKx : oKx) + 16;
+        objT[i] = (oY - h) >> 4;
+        objB[i] = (oY + h) >> 4;
+        if ((k = o->flags >> 4) != 0) {
+            find[k - 1].l = (oX - w) >> 4;
+            find[k - 1].r = (oX + w) >> 4;
+            find[k - 1].t = objT[i];
+            find[k - 1].b = objB[i];
+            findObj[k - 1] = *o;
+            findR[k - 1] = (((w > h) ? w : h) >> 4) + 6;
+        }
+        UnlockSym(o->sym);
+    }
+    UnlockPic(sPic);
+    sPainted = 0;
+    return TRUE;
+}
+
+/* Streifen n malen */
+static void
+PaintBand(word n)
+{
+    sword t = n * bandH, b = t + bandH;
+
+    if (b > PH) b = PH;
+    LockPic(sPic);
+    SetTarget((byte *) MemLock(sBand[n]), PW, t, b, PW, PH);
+    DrawGrads(pGrad, nGrad);
+    DrawObjs(TRUE);
+    MemUnlock(sBand[n]);
+    UnlockPic(sPic);
+}
+
+/* Kleines Bild n fuer die Auswahl malen */
+static void
+PaintThumb(word n)
+{
+    if (sThumb[n]) return;
+    sThumb[n] = MemAlloc(thW * thH, HF_SWAPABLE, 0);
+    if (!sThumb[n]) return;
+    LockPic(n);
+    SetTarget((byte *) MemLock(sThumb[n]), thW, 0, thH, thW, thH);
+    DrawGrads(pGrad, nGrad);
+    DrawObjs(FALSE);
+    MemUnlock(sThumb[n]);
+    UnlockPic(n);
+}
+
+static void
+FreeThumbs(void)
+{
+    word i;
+
+    for (i = 0; i < NUM_PICS; i++) {
+        if (sThumb[i]) MemFree(sThumb[i]);
+        sThumb[i] = NullHandle;
+    }
+}
+
+/* Gesuchte Figur k so in das Feld d malen (size x size Punkte, schon mit
+ * der Grundfarbe gefuellt), dass sie es ausfuellt */
+static void
+PaintIcon(word k, byte *d, sword size)
+{
+    Obj         o = findObj[k];
+    const byte *s = LockSym(o.sym);
+    word        big = (s[6] > s[7]) ? s[6] : s[7];
+    dword       q = ((dword) (size - 4) * 32768L) / ((dword) big * *(const word *) s);
+
+    o.scale = (q > 255) ? 255 : (byte) q;
+    o.x = o.y = 0;
+    SetTarget(d, size, 0, size, REF_W, REF_H);
+    tg.ox = size * 8 - (sword) ((sdword) ((const sword *) s)[1] * o.scale / 32) *
+                       ((o.flags & OF_FLIP) ? -1 : 1);
+    tg.oy = size * 8 - (sword) ((sdword) ((const sword *) s)[2] * o.scale / 32);
+    if (PlaceObj(&o, s)) DrawObj(&o, s);
+    UnlockSym(o.sym);
+}
+
+#pragma code_seg()
